@@ -1,10 +1,10 @@
 """
-Distribution and K-means clustering of protein main-chain angles (phi, psi)
+Distribution, K-means and DBSCAN clustering of protein main-chain angles (phi, psi)
 
 Run:    python assignment_3.py          (in PyCharm: right-click the file > Run)
         data_assignment3.csv must be in the same folder as this script.
 Needs:  pandas, numpy, matplotlib, scikit-learn
-Output: figure1..figure7 PNG files saved next to this script (not shown on screen)
+Output: figure1..figure11 PNG files saved in the figures/ folder (not shown on screen)
         + a results summary printed at the end.
 """
 
@@ -15,7 +15,8 @@ import matplotlib
 matplotlib.use("Agg")                          # save figures to files, no window needed
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm, LinearSegmentedColormap
-from sklearn.cluster import KMeans
+from sklearn.cluster import KMeans, DBSCAN
+from sklearn.neighbors import NearestNeighbors
 from sklearn.metrics import silhouette_score, adjusted_rand_score
 
 
@@ -51,9 +52,9 @@ REGION_LABEL = {"beta-sheet": "β-sheet",
 
 
 def savefig(fig, name):
-    """Save a figure as PNG in the script's folder and close it."""
+    """Save a figure as PNG in the figures/ folder and close it."""
     fig.tight_layout()
-    fig.savefig(os.path.join(HERE, name), dpi=200, bbox_inches="tight", pad_inches=0.15)
+    fig.savefig(os.path.join(HERE, "figures", name), dpi=200, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
 
 
@@ -393,9 +394,224 @@ print(f"Right edge (phi > 150):   {near_right.sum():,} residues | raw angles: "
       f"{pd.Series(region_plain[near_right]).value_counts().to_dict()} | wrap-around: "
       f"{pd.Series(region_torus[near_right]).value_counts().to_dict()}")
 
-print("\nFigures saved in", HERE)
+print("\nFigures saved in", os.path.join(HERE, "figures"))
 for f in ["figure1_scatter_plot.png", "figure2_2d_histogram.png", "figure3_choose_k.png",
           "figure4_kmeans_k2_to_k7.png", "figure5_kmeans_k3.png",
           "figure6_choose_k_wraparound.png", "figure7_raw_vs_wraparound.png"]:
+    print("  ", f)
+print(line)
+
+
+# ============================================================================
+# 9. DBSCAN: choice of the two parameters                         [part 3a]
+#    DBSCAN needs no K. A point is a "core point" if at least MIN_SAMPLES
+#    points (itself included) lie within distance EPS of it. Core points that
+#    are within EPS of each other form one cluster; points that are not within
+#    EPS of any core point are outliers (label -1).
+#    It is run on the cos/sin features of part 2c, so the wrap-around at +-180
+#    is handled. For small distances, a distance in that space is the angle in
+#    radians, so EPS = 0.2 is about 11.5 degrees.
+# ============================================================================
+EPS = 0.2                       # neighbourhood radius (cos/sin space, ~11.5 degrees)
+MIN_SAMPLES = 100               # points needed inside EPS to be a core point
+PRO_MIN_SAMPLES = 10            # part 4: PRO has 18x fewer points, so a lower threshold
+EPS_GRID = [0.08, 0.10, 0.12, 0.15, 0.20, 0.25]
+MIN_SAMPLES_GRID = [5, 10, 50, 100]
+OUTLIER_COLOUR = "#0b0b0b"
+
+
+def run_dbscan(features, eps, min_samples):
+    """DBSCAN labels, renumbered so that 0 is the largest cluster; -1 = outlier."""
+    raw = DBSCAN(eps=eps, min_samples=min_samples).fit(features).labels_
+    labels = raw.copy()
+    if raw.max() >= 0:
+        order = np.argsort(-np.bincount(raw[raw >= 0]))    # biggest cluster first
+        new_label = np.empty(len(order), int)
+        new_label[order] = np.arange(len(order))
+        labels[raw >= 0] = new_label[raw[raw >= 0]]
+    return labels
+
+
+def sweep(features, min_samples_grid):
+    """Number of clusters and outliers for every (min_samples, eps) combination."""
+    rows = []
+    for ms in min_samples_grid:
+        for eps in EPS_GRID:
+            lab = run_dbscan(features, eps, ms)
+            rows.append({"min_samples": ms, "eps": eps, "clusters": lab.max() + 1,
+                         "outliers": int((lab == -1).sum()),
+                         "outliers_%": round(100 * (lab == -1).mean(), 1),
+                         "largest_clusters": np.bincount(lab[lab >= 0])[:4].tolist()})
+    return pd.DataFrame(rows)
+
+
+# Distance from every point to its MIN_SAMPLES-th nearest point (itself counted,
+# as DBSCAN does): a point is a core point exactly when this distance <= EPS.
+kdist = NearestNeighbors(n_neighbors=MIN_SAMPLES).fit(X_torus).kneighbors(X_torus)[0][:, -1]
+# If the points were spread evenly over the whole plot, this many would fall in one EPS-circle
+uniform_in_eps = len(df) * np.pi * np.degrees(EPS) ** 2 / 360 ** 2
+sweep_all = sweep(X_torus, MIN_SAMPLES_GRID)
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 4.6))
+axes[0].plot(np.sort(kdist), color=CLUSTER_COLOURS[0], lw=2)
+axes[0].axhline(EPS, color=OUTLIER_COLOUR, lw=1, ls="--")
+axes[0].annotate(f"eps = {EPS}  ({100 * np.mean(kdist <= EPS):.1f}% of points are core points)",
+                 (0, EPS), textcoords="offset points", xytext=(6, 6))
+axes[0].set(xlabel="Residues, sorted by distance",
+            ylabel=f"Distance to the {MIN_SAMPLES}th nearest point",
+            title=f"(a) k-distance plot, k = min_samples = {MIN_SAMPLES}")
+for ms, colour in zip(MIN_SAMPLES_GRID, CLUSTER_COLOURS[3:]):
+    part = sweep_all[sweep_all["min_samples"] == ms]
+    axes[1].plot(part["eps"], part["clusters"], "-o", color=colour, lw=2, ms=6,
+                 label=f"min_samples = {ms}")
+axes[1].plot(EPS, 3, "o", ms=14, mfc="none", mec=OUTLIER_COLOUR, mew=1.5)
+axes[1].set_yscale("log")
+axes[1].set_yticks([1, 2, 3, 5, 10, 20, 50, 100], labels=[1, 2, 3, 5, 10, 20, 50, 100])
+axes[1].set(xlabel="eps", ylabel="Number of clusters (log scale)", xticks=EPS_GRID,
+            title="(b) Number of clusters found (circle = chosen)")
+axes[1].legend(frameon=False, fontsize=9)
+for ax in axes:
+    ax.grid(alpha=0.25, lw=0.5)
+fig.suptitle("Figure 8: Choosing eps and min_samples for DBSCAN")
+savefig(fig, "figure8_dbscan_parameters.png")
+
+
+# ============================================================================
+# 10. DBSCAN on all residues, compared with K-means          [parts 3a, 3b, 3c]
+# ============================================================================
+def plot_dbscan(ax, labels, title):
+    """plot_clusters + the outliers in black. Returns the region name of each cluster.
+    Residues with a label below -1 (not part of the clustered subset) are not drawn."""
+    names = [region_name(c) for c in centres_in_degrees(labels, circular=True)]
+    assert len(set(names)) == len(names), "two clusters in one region: colours would repeat"
+    plot_clusters(ax, labels, title, names, circular=True)
+    out = labels == -1
+    ax.scatter(phi[out], psi[out], s=4, color=OUTLIER_COLOUR, lw=0, rasterized=True)
+    ax.scatter([], [], s=40, color=OUTLIER_COLOUR, label=f"Outliers ({out.sum():,})")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=2, fontsize=9,
+              frameon=False)
+    return names
+
+
+labels_db = run_dbscan(X_torus, EPS, MIN_SAMPLES)
+assert not (labels_db[kdist <= EPS] == -1).any()      # self-check: a core point is never an outlier
+is_outlier = labels_db == -1
+
+# Figure 9: K-means (wrap-around) next to DBSCAN, outliers highlighted
+fig, axes = plt.subplots(1, 2, figsize=(13, 7.4))
+plot_clusters(axes[0], labels_torus, f"(a) K-means, K = {K_CHOSEN} (wrap-around)",
+              names_torus, circular=True)
+names_db = plot_dbscan(axes[1], labels_db, f"(b) DBSCAN, eps = {EPS}, min_samples = {MIN_SAMPLES}")
+fig.suptitle("Figure 9: Clusters found by K-means and by DBSCAN (black = DBSCAN outliers)")
+savefig(fig, "figure9_dbscan_clusters.png")
+
+table_db = cluster_table(labels_db, names_db, circular=True)
+region_db = np.array(names_db + ["outlier"])[labels_db]            # label -1 -> "outlier"
+kmeans_vs_dbscan = pd.crosstab(pd.Series(region_torus, name="K-means (wrap-around)"),
+                               pd.Series(region_db, name="DBSCAN"))
+ari_db = adjusted_rand_score(labels_torus[~is_outlier], labels_db[~is_outlier])
+
+# Figure 10: which residue types are the outliers?                 [part 3c]
+# Counts favour the common residue types, so the share of each type is shown too.
+outlier_count = df["residue name"][is_outlier].value_counts()
+outlier_share = (100 * outlier_count / df["residue name"].value_counts()).sort_values(ascending=False)
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 4.8))
+for ax, values, ylabel, fmt in [
+        (axes[0], outlier_count, "Number of outliers", "{:.0f}"),
+        (axes[1], outlier_share, "Outliers, % of all residues of that type", "{:.1f}")]:
+    bars = ax.bar(values.index, values.values, color=CLUSTER_COLOURS[0])
+    ax.bar_label(bars, labels=[fmt.format(v) for v in values.values], fontsize=7, padding=2)
+    ax.set(xlabel="Amino acid residue type", ylabel=ylabel)
+    ax.tick_params(axis="x", rotation=90)
+    ax.grid(axis="y", alpha=0.25, lw=0.5)
+    ax.margins(y=0.1)
+axes[0].set_title("(a) Number of outliers per residue type")
+axes[1].set_title("(b) Share of each residue type that is an outlier")
+fig.suptitle(f"Figure 10: DBSCAN outliers by residue type ({is_outlier.sum():,} outliers in total)")
+savefig(fig, "figure10_outliers_by_residue.png")
+
+
+# ============================================================================
+# 11. DBSCAN on proline (PRO) only                                [part 4]
+#     Proline's side chain is a ring that is bonded back to the main chain, so
+#     its phi angle can hardly rotate. With only 1,596 residues the threshold
+#     of part 3 is too strict, so min_samples is lowered; eps stays the same.
+# ============================================================================
+is_pro = (df["residue name"] == "PRO").to_numpy()
+
+
+def pro_labels(min_samples):
+    """DBSCAN on the PRO residues only; all other residues get the label -2."""
+    labels = np.full(len(df), -2)
+    labels[is_pro] = run_dbscan(X_torus[is_pro], EPS, min_samples)
+    return labels
+
+
+labels_pro_q3 = pro_labels(MIN_SAMPLES)             # same parameters as part 3
+labels_pro = pro_labels(PRO_MIN_SAMPLES)            # adjusted
+sweep_pro = sweep(X_torus[is_pro], [5, 10, 20, 30])
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 7.4))
+plot_dbscan(axes[0], labels_db, f"(a) All residue types, min_samples = {MIN_SAMPLES}")
+axes[1].scatter(phi, psi, s=2, alpha=0.15, color=GREY, lw=0, rasterized=True)
+names_pro = plot_dbscan(axes[1], labels_pro,
+                        f"(b) PRO only, min_samples = {PRO_MIN_SAMPLES} (grey = all other residues)")
+fig.suptitle(f"Figure 11: DBSCAN clusters for all residues and for PRO only (eps = {EPS})")
+savefig(fig, "figure11_dbscan_pro.png")
+
+centres_pro = centres_in_degrees(labels_pro, circular=True)
+region_pro = np.array(names_pro + ["outlier"])[labels_pro[is_pro]]
+pro_general_vs_own = pd.crosstab(pd.Series(region_db[is_pro], name="general clusters (part 3)"),
+                                 pd.Series(region_pro, name="PRO-only clusters"))
+
+
+# ============================================================================
+# 12. Results summary                                      [parts 3a, 3b, 3c, 4]
+# ============================================================================
+print("\n" + line)
+print("RESULTS SUMMARY, DBSCAN")
+print(line)
+
+print(f"\n[3a  PARAMETERS: eps = {EPS} (about {np.degrees(EPS):.1f} degrees), "
+      f"min_samples = {MIN_SAMPLES}]")
+print(f"Points expected in one eps-circle if the data were spread evenly: {uniform_in_eps:.0f}")
+print(f"Core points: {np.sum(kdist <= EPS):,} ({100 * np.mean(kdist <= EPS):.1f}%)")
+print("Other parameter values (all residues):")
+print(sweep_all.to_string(index=False))
+
+print("\n[3a/3b  DBSCAN CLUSTERS, ALL RESIDUES]")
+print(table_db.to_string(index=False))
+print("\nK-means with wrap-around (rows) against DBSCAN (columns):")
+print(kmeans_vs_dbscan.to_string())
+print(f"Agreement on the residues that are not outliers (ARI): {ari_db:.3f}")
+
+print("\n[3c  OUTLIERS]")
+print(f"Outliers: {is_outlier.sum():,} of {len(df):,} ({100 * is_outlier.mean():.1f}%)")
+print(pd.DataFrame({"outliers": outlier_count,
+                    "%_of_type": outlier_share.round(1)}).sort_values(
+                        "outliers", ascending=False).to_string())
+
+print(f"\n[4  PRO ONLY: {is_pro.sum():,} residues]")
+print(f"phi of PRO, 5% / 50% / 95% of residues: "
+      f"{np.percentile(phi[is_pro], [5, 50, 95]).round().tolist()} | "
+      f"PRO residues with phi > 0: {np.sum(phi[is_pro] > 0)}")
+print(f"With the parameters of part 3 (min_samples = {MIN_SAMPLES}): "
+      f"{labels_pro_q3.max() + 1} clusters, {np.sum(labels_pro_q3 == -1)} outliers "
+      f"({100 * np.mean(labels_pro_q3[is_pro] == -1):.1f}%)")
+print(f"With min_samples = {PRO_MIN_SAMPLES}: {labels_pro.max() + 1} clusters, "
+      f"{np.sum(labels_pro == -1)} outliers "
+      f"({100 * np.mean(labels_pro[is_pro] == -1):.1f}%)")
+for c, name in enumerate(names_pro):
+    print(f"   {name}: {np.sum(labels_pro == c):,} residues, "
+          f"centre ({centres_pro[c, 0]:.0f}, {centres_pro[c, 1]:.0f})")
+print("Other parameter values (PRO only):")
+print(sweep_pro.to_string(index=False))
+print("\nWhere the PRO residues are in the general clusters (rows) and in their own (columns):")
+print(pro_general_vs_own.to_string())
+
+print("\nFigures saved in", os.path.join(HERE, "figures"))
+for f in ["figure8_dbscan_parameters.png", "figure9_dbscan_clusters.png",
+          "figure10_outliers_by_residue.png", "figure11_dbscan_pro.png"]:
     print("  ", f)
 print(line)
